@@ -1,0 +1,9 @@
+{
+  "authenticated_ports": [
+    {
+      "ports": [80, 443],
+      "reason": "Redmine behind nginx basic auth, agreed with the customer 2026-12-01",
+      "until": "2027-06-01"
+    }
+  ]
+}

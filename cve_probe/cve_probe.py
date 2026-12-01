@@ -27,8 +27,10 @@ import sys
 import time
 from datetime import date, datetime
 
-VERSION = "1.21"
+VERSION = "1.22"
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
+CONFIRM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cve_probe_exposure.json")
+GUEST_CONFIRM_FILE = "/opt/microdevops/cve_probe/cve_probe_exposure.json"   # read inside a guest's root
 CMD_TIMEOUT = 20
 
 # Status -> severity (agreed with the fleet alert policy), severity -> exit code.
@@ -3102,14 +3104,69 @@ def local_networks(pid=None, root="/"):
     return nets, own
 
 
+def load_confirmations(path, today=None):
+    """Operator confirmations from a JSON file: {"authenticated_ports": [{"ports": [...],
+    "reason": "...", "until": "YYYY-MM-DD"}]}, meaning that requests to the application behind
+    those ports need authentication. Returns (entries, error): every entry with "state" active,
+    expired or invalid and an "error" text; error for the file as a whole. A missing file is no
+    error. Only active entries are used, so a mistake never lowers a verdict."""
+    text = read_file(path)
+    if text is None:
+        return [], None
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        return [], "not valid JSON: %s" % e
+    if not isinstance(data, dict):
+        return [], "not a JSON object"
+    today = today or date.today()
+    out, notes = [], ["unknown key %s ignored" % k for k in sorted(data) if k != "authenticated_ports"]
+    items = data.get("authenticated_ports", [])
+    if not isinstance(items, list):
+        return [], "authenticated_ports is not a list"
+    for raw in items:
+        e = {"ports": [], "reason": "", "until": "", "state": "invalid", "error": None}
+        if not isinstance(raw, dict):
+            e["error"] = "entry is not an object"
+            out.append(e)
+            continue
+        ports, reason, until = raw.get("ports"), raw.get("reason"), raw.get("until")
+        e["ports"] = ports if isinstance(ports, list) else []
+        e["reason"] = reason if isinstance(reason, str) else ""
+        e["until"] = until if isinstance(until, str) else ""
+        if not isinstance(ports, list) or not ports or \
+                not all(isinstance(x, int) and not isinstance(x, bool) and 0 < x < 65536 for x in ports):
+            e["error"] = "ports must be a non-empty list of port numbers"
+        elif not e["reason"].strip():
+            e["error"] = "reason is missing"
+        else:
+            try:
+                d = datetime.strptime(e["until"], "%Y-%m-%d").date()
+            except ValueError:
+                d = None
+            if d is None:
+                e["error"] = "until must be a date YYYY-MM-DD"
+            elif d < today:
+                e["state"], e["error"] = "expired", "expired on %s" % e["until"]
+            elif (d - today).days > 366:
+                e["error"] = "until is more than a year ahead"
+            else:
+                e["state"] = "active"
+        out.append(e)
+    return out, "; ".join(notes) or None
+
+
 class HostExposure(object):
     """What the host itself shows about being reachable and about running foreign code. An
     upper bound: a firewall or NAT in front of the host may close what looks open from here.
     Anything that cannot be determined counts as exposed."""
 
-    def __init__(self, host, kf, guest=None):
+    def __init__(self, host, kf, guest=None, confirm_path=CONFIRM_FILE):
         self.host = host
         self.kf = kf
+        self.confirm_path = confirm_path if guest is None else in_root("/proc/%d/root" % guest[1], GUEST_CONFIRM_FILE)
+        self.confirmations, self.confirm_error = [], None
+        self.confirmed = {}       # port -> active confirmation entry
         self.guest = guest        # None for the host, else (name, pid) of an LXC/Incus guest seen from it
         self.root = "/" if guest is None else "/proc/%d/root" % guest[1]
         self.guests = []          # per running guest: {"name", "entry", "entry_points", "error", "exposure"}
@@ -3374,6 +3431,12 @@ class HostExposure(object):
             for L in self.listeners.values():
                 if L["state"] == "restricted":
                     L["admitted"], L["unnamed"], L["proxy"] = [], 1, ("unnamed_source", "sources could not be read")
+        self.confirmations, self.confirm_error = load_confirmations(self.confirm_path)
+        for e in self.confirmations:
+            if e["state"] == "active":
+                for p in e["ports"]:
+                    self.confirmed.setdefault(p, e)
+            log("confirmation %s: %s %s" % (e["ports"], e["state"], e["error"] or e["reason"]))
         self._container_ports()
         if gpid is None:
             self._accounts()      # a guest's accounts are not entry points either; not read
@@ -3434,7 +3497,8 @@ class HostExposure(object):
                     g = {"name": name, "entry": True, "entry_points": [], "exposure": None, "error": gx.error}
                 else:
                     g = {"name": name, "entry": bool(gx.entry_points), "entry_points": gx.entry_points,
-                         "exposure": gx, "error": gx.evidence_error and "proxy evidence: %s" % gx.evidence_error}
+                         "exposure": gx, "error": gx.evidence_error and "proxy evidence: %s" % gx.evidence_error,
+                         "confirmed_ports": sorted(gx.confirmed)}
             log("guest %s: entry=%s %s" % (name, g["entry"], g["error"] or g["entry_points"]))
             self.guests.append(g)
 
@@ -3515,10 +3579,17 @@ class HostExposure(object):
                     first = how[0]
                     P.update(host_port=first[2], host_ip=first[1], state="closed", how="loopback",
                              text="published on loopback only", entry=False)
+                P["confirmed"] = P["host_port"] in self.confirmed and P["state"] != "closed"
+                if P["confirmed"]:
+                    c_ = self.confirmed[P["host_port"]]
+                    P["entry"] = False
+                    P["text"] = "%s, confirmed by operator: %s (until %s)" % (P["text"], c_["reason"], c_["until"])
                 P["text"] = "host port %s %s: %s" % (P["host_port"] if P["host_port"] is not None else "?", P["text"], ev)
                 ports.append(P)
             c["ports"] = ports
             c["state"] = max((P["state"] for P in ports), key=lambda x: EXPOSURE_RANK[x])
+            # for bugs carried in a request: the ports an operator did not confirm as authenticated
+            c["state_request"] = max([P["state"] for P in ports if not P["confirmed"]] or ["closed"], key=lambda x: EXPOSURE_RANK[x])
             c["entry"] = any(P["entry"] for P in ports)
             shown = [P for P in ports if P["entry"]] or ports
             c["evidence"] = c["detail"] = "; ".join(P["text"] for P in shown[:4]) + (" (+%d more)" % (len(shown) - 4) if len(shown) > 4 else "")
@@ -3635,6 +3706,8 @@ class HostExposure(object):
         for port, L in sorted(self.listeners.items()):
             if L["container"]:
                 continue          # a published container: reported with the containers below
+            if port in self.confirmed and L["state"] != "closed":
+                continue          # an operator confirmed that requests here need authentication
             who = ",".join(sorted(L["owners"])) or "unknown process"
             what = "%s port %d" % (who, port) if L["evidence"] in L["owners"] or not L["evidence"] else "%s port %d: %s" % (who, port, L["evidence"])
             if L["state"] == "open" and L["class"] not in ("admin", "none"):
@@ -3709,10 +3782,10 @@ class HostExposure(object):
                 for c in self.containers:
                     if c["id"] != inst.container_id:
                         continue
-                    if c["state"] == "open":
+                    if (c.get("state_request", c["state"]) if through_proxy else c["state"]) == "open":
                         return "open", "%s: %s" % (c["where"], c["detail"])
                     for P in c.get("ports", []):
-                        if through_proxy and P["state"] == "restricted" and P["proxy_evidence"] != "none":
+                        if through_proxy and P["state"] == "restricted" and P["proxy_evidence"] != "none" and not P["confirmed"]:
                             return "proxy", "%s: %s" % (c["where"], P["text"])
                 hostwide = True       # else it may still be served through a listener of the host
                 continue
@@ -3741,12 +3814,19 @@ class HostExposure(object):
             if wide[0] in ("open", "proxy"):
                 return wide[0], "%s; own port %s is not open, a web listener of the host may serve it" % (
                     wide[1], ",".join(str(p) for p in sorted(own_ports)[:6]))
+            if " confirmed by operator: " in wide[1]:
+                # name what closed the web front, not only the application's own port
+                return "limited", "%s; own port %s is not open" % (wide[1], ",".join(str(p) for p in sorted(own_ports)[:6]))
         return res
 
     def _judge_ports(self, own_ports, hostwide, through_proxy):
-        """judge() for a set of own ports, with or without the other listeners of the host."""
-        cand = []                 # (port, state)
+        """judge() for a set of own ports, with or without the other listeners of the host. For a
+        bug carried in a request, ports an operator confirmed as authenticated do not count."""
+        cand, confirmed = [], []  # (port, state)
         for port, L in self.listeners.items():
+            if through_proxy and port in self.confirmed and L["state"] != "closed" and (port in own_ports or hostwide):
+                confirmed.append(port)
+                continue
             if port in own_ports:
                 cand.append((port, L["state"]))
             elif hostwide and not (through_proxy and L["class"] not in PROXIED_CLASSES):
@@ -3754,7 +3834,7 @@ class HostExposure(object):
         proxy = dict((p, self.listeners[p]["proxy"] or ("unnamed_source", "")) for p, st in cand if st == "restricted")
         if hostwide:
             for c in self.containers:
-                if c["state"] == "open" and (c["entry"] or not through_proxy):
+                if (c.get("state_request", c["state"]) if through_proxy else c["state"]) == "open" and (c["entry"] or not through_proxy):
                     return "open", "%s: %s" % (c["where"], c["detail"])
         opened = sorted(p for p, st in cand if st == "open")
         if opened:
@@ -3773,6 +3853,10 @@ class HostExposure(object):
                         ",".join(str(p) for p in maybe[:6]), " (%s)" % ptext if ptext else "")
                 return "proxy", "port %d has a proxy in front: %s" % (best, ptext)
             return "limited", "port %s accepted only from particular sources" % ports
+        if confirmed:
+            c_ = self.confirmed[min(confirmed)]
+            return "limited", "port %s confirmed by operator: %s (until %s)" % (
+                ",".join(str(p) for p in sorted(confirmed)[:6]), c_["reason"], c_["until"])
         if cand:
             return "closed", "no accept rule for port %s" % ",".join(str(p) for p, _ in sorted(cand)[:6])
         return "closed", "no TCP listener reachable from outside the host" if hostwide else "no non-loopback listener"
@@ -3788,10 +3872,14 @@ class HostExposure(object):
                 "containers": [{"where": c["where"], "state": c["state"], "entry": c["entry"], "evidence": c["evidence"],
                                 "ports": [{"host_ip": P["host_ip"], "host_port": P["host_port"], "container_port": P["container_port"],
                                            "state": P["state"], "how": P["how"], "class": P["class"], "entry": P["entry"],
-                                           "proxy_evidence": P["proxy_evidence"]} for P in c.get("ports", [])]}
+                                           "proxy_evidence": P["proxy_evidence"], "confirmed": P["confirmed"]} for P in c.get("ports", [])]}
                                for c in self.containers],
                 "lxc_guests": sorted(self.lxc_guests),
+                "confirmations": {"path": self.confirm_path, "error": self.confirm_error,
+                                  "entries": [dict((k, e[k]) for k in ("ports", "reason", "until", "state", "error"))
+                                              for e in self.confirmations]},
                 "guests": [{"name": g["name"], "entry": g["entry"], "entry_points": g["entry_points"], "error": g["error"],
+                            "confirmed_ports": g.get("confirmed_ports", []),
                             "open_ports": sorted(p for p, L in g["exposure"].listeners.items() if L["state"] == "open") if g["exposure"] else [],
                             "limited_ports": sorted(p for p, L in g["exposure"].listeners.items() if L["state"] == "restricted") if g["exposure"] else []}
                            for g in self.guests],
@@ -3849,6 +3937,8 @@ def main():
     global VERBOSE
     ap = argparse.ArgumentParser(description="Read-only probe for a curated list of critical CVEs.")
     ap.add_argument("--rules-dir", default=RULES_DIR)
+    ap.add_argument("--exposure-file", default=CONFIRM_FILE,
+                    help="operator confirmations for --severity exposure (default: cve_probe_exposure.json next to the probe)")
     ap.add_argument("--only", action="append", help="rule family or CVE id to evaluate (repeatable)")
     ap.add_argument("--kernel-only", action="store_true")
     ap.add_argument("--php-only", action="store_true")
@@ -3921,7 +4011,7 @@ def main():
             f.severity = f.severity_default = f.severity_exposure = own
     # Both severities are always computed; --severity only chooses the headline one.
     sev_default = worst(findings)
-    hx = HostExposure(host, kf if kf is not None else KernelFacts(host))
+    hx = HostExposure(host, kf if kf is not None else KernelFacts(host), confirm_path=args.exposure_file)
     log("host exposure: %s" % hx.as_dict())
     for f in findings:
         f.severity_exposure, f.severity_reason = exposure_severity(f, by_family.get(f.family, {}), hx)
@@ -3980,6 +4070,13 @@ def main():
                 print("    error: %s" % e)
         if args.severity == "exposure":
             print("host exposure: %s" % hx.summary())
+            if hx.confirmed:
+                print("confirmed by operator (%s): port(s) %s" % (hx.confirm_path, ",".join(str(p) for p in sorted(hx.confirmed))))
+            for e in hx.confirmations:
+                if e["state"] != "active":
+                    print("WARNING: confirmation for port(s) %s ignored: %s" % (",".join(str(p) for p in e["ports"]) or "?", e["error"]))
+            if hx.confirm_error:
+                print("WARNING: %s: %s" % (hx.confirm_path, hx.confirm_error))
         print("")
         hidden = 0
         for f in sorted(findings, key=lambda f: (-SEVERITY_RANK[f.severity], f.family, f.cve)):

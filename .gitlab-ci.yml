@@ -160,6 +160,7 @@ make_deb_v1:
     # cve_probe
     cp cve_probe/cve_probe.py \
        cve_probe/README.md \
+       cve_probe/cve_probe_exposure.json.example \
        builds/v1/deb/sysadmws-utils-v1/opt/microdevops/cve_probe
     cp cve_probe/rules/*.json \
        builds/v1/deb/sysadmws-utils-v1/opt/microdevops/cve_probe/rules

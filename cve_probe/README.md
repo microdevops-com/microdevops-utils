@@ -134,6 +134,29 @@ stranger may get code running on the host; a trusted but unprivileged user is no
 A remote kernel bug is judged on the guests' listening ports as well as the host's: they reach
 the same kernel.
 
+Operator confirmation. Some protection the probe cannot judge reliably, such as HTTP basic auth
+in front of an application, can be stated by hand in `cve_probe_exposure.json` next to the probe
+(`--exposure-file` for another path; the package ships `cve_probe_exposure.json.example`):
+
+```json
+{"authenticated_ports": [
+  {"ports": [80, 443],
+   "reason": "Redmine behind nginx basic auth, agreed with the customer 2026-12-01",
+   "until": "2027-06-01"}
+]}
+```
+
+It says that requests to the application behind those ports need authentication. In exposure
+mode only, a confirmed port is not an entry point (a published container port with that host
+port neither), and a bug carried in an ordinary request (`through_proxy`) does not count it as a
+way in; the reason text says "confirmed by operator". Bugs in the server that parses the request
+before authentication (nginx2root, sshhole) and remote kernel bugs ignore it. Every entry needs
+ports, a reason and an `until` date at most a year ahead; an expired or invalid entry, or a
+broken file, is ignored and reported (a warning line in the text output,
+`host_exposure.confirmations` in JSON), so a mistake never lowers a verdict. When the host judges
+an LXC/Incus guest it reads the guest's own `/opt/microdevops/cve_probe/cve_probe_exposure.json`.
+Default mode ignores the file.
+
 A published container port is judged by how it reaches the container, read from the rules and
 processes present; `host_exposure.containers[].ports` carries the result per port.
 
