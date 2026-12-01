@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import date, datetime
 
-VERSION = "1.20"
+VERSION = "1.21"
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CMD_TIMEOUT = 20
 
@@ -383,6 +383,23 @@ class KernelImage(object):
                 "has_changelog": bool(self.changelog)}
 
 
+def guest_net(kf, name, pid):
+    """KernelFacts of an LXC/Incus guest seen from the host, for its firewall: the guest's own
+    netfilter rules and routes, read in its network namespace; kernel modules are the host's."""
+    g = object.__new__(KernelFacts)
+    g.host, g.loaded, g.builtin = kf.host, kf.loaded, kf.builtin
+    g._fw_rules = g._fw_chains = g._publish_texts = g._foreign_netns = None
+    g._reach, g._reach_src = {}, {}
+    g.netns_pid = pid
+    g.owns_pid = lambda p: _guest_of(p) == name
+    return g
+
+
+def _guest_of(pid):
+    m = LXC_GUEST_RE.search(read_file("/proc/%d/cgroup" % pid, "") or "")
+    return m.group(1) if m else None
+
+
 class KernelFacts(object):
     def __init__(self, host):
         self.host = host
@@ -405,6 +422,11 @@ class KernelFacts(object):
         self._reach_src = {}      # (fam, port) -> source conditions of the limited accepts
         self._publish_texts = None
         self._foreign_netns = None
+        self.netns_pid = None       # None: our own network namespace
+
+    def owns_pid(self, pid):
+        """Whether a process belongs to the system these facts describe (all of them on the host)."""
+        return True
 
     def _installed(self):
         rels = set()
@@ -595,9 +617,10 @@ class KernelFacts(object):
         if self._fw_chains is None:
             has = lambda m: m in self.loaded or m in self.builtin
             nft_ok = has("nf_tables")
-            self._fw_chains = {"nft": _nft_chains(nft_ok),
-                               "ip": _iptables_chains(nft_ok, has("ip_tables"), ""),
-                               "ip6": _iptables_chains(nft_ok, has("ip6_tables"), "6")}
+            p = self.netns_pid
+            self._fw_chains = {"nft": _nft_chains(nft_ok, p),
+                               "ip": _iptables_chains(nft_ok, has("ip_tables"), "", p),
+                               "ip6": _iptables_chains(nft_ok, has("ip6_tables"), "6", p)}
         return self._fw_chains
 
     def port_reachability(self, fam, port):
@@ -610,7 +633,7 @@ class KernelFacts(object):
         if key in self._reach:
             return self._reach[key]
         ch = self.fw_chains()
-        pub = _default_ifaces(fam)
+        pub = _default_ifaces(fam, self.netns_pid)
         results, sources = [], []
         ipt = ch[fam]
         for k, c in ipt.items():
@@ -824,12 +847,18 @@ def _hooked_rules(tool, chains, jump_of, is_accept):
     return rules
 
 
-def _nft_chains(nft_ok):
+def _in_netns(argv, pid):
+    """argv run in the network namespace of pid (another guest's firewall), plainly for None."""
+    return argv if pid is None else ["nsenter", "-t", str(pid), "-n", "--"] + argv
+
+
+def _nft_chains(nft_ok, pid=None):
     """Chains from `nft list ruleset`, every family, keyed (family, table, chain), with hook,
-    type and policy. Rules wrapped over several lines (long sets) are joined until braces balance."""
-    if not nft_ok or not which("nft"):
+    type and policy. Rules wrapped over several lines (long sets) are joined until braces balance.
+    pid: list the ruleset of that process's network namespace instead of our own."""
+    if not nft_ok or not which("nft") or (pid is not None and not which("nsenter")):
         return {}
-    rc, out, _ = run(["nft", "list", "ruleset"])
+    rc, out, _ = run(_in_netns(["nft", "list", "ruleset"], pid))
     if rc != 0:
         return {}
     chains = {}
@@ -896,7 +925,7 @@ def _iptables_backend(cli):
     return "nft" if "nf_tables" in out else "legacy"
 
 
-def _iptables_chains(nft_ok, legacy_ok, v):
+def _iptables_chains(nft_ok, legacy_ok, v, pid=None):
     """Chains from iptables-save (v "") or ip6tables-save (v "6"), plus the legacy/nft variants
     when they show something else, keyed (cli, table, chain), with the built-in policy.
     nat table chains are not hooks here: they only see the first packet of a flow."""
@@ -908,7 +937,7 @@ def _iptables_chains(nft_ok, legacy_ok, v):
         backend = _iptables_backend(cli.replace("ip6", "ip"))
         if (backend == "legacy" and not legacy_ok) or (backend == "nft" and not nft_ok):
             continue
-        rc, out, _ = run([cli])
+        rc, out, _ = run(_in_netns([cli], pid))
         # iptables-save and iptables-nft-save print the same ruleset under different headers
         # ... and with packet counters that move between the two calls on a busy host
         body = "\n".join(re.sub(r"\[\d+:\d+\]", "", l) for l in out.splitlines() if not l.startswith("#"))
@@ -942,16 +971,18 @@ def _iptables_ruleset(chains):
 # Reachability: can any source open a new TCP connection to a local port
 # ----------------------------------------------------------------------------
 
-def _default_ifaces(fam):
-    """Interfaces carrying a default route: an accept limited to one of these is not a limit."""
+def _default_ifaces(fam, pid=None):
+    """Interfaces carrying a default route: an accept limited to one of these is not a limit.
+    pid: the routes of that process's network namespace."""
     out = set()
+    net = "/proc/net" if pid is None else "/proc/%d/net" % pid
     if fam == "ip":
-        for line in (read_file("/proc/net/route", "") or "").splitlines()[1:]:
+        for line in (read_file(net + "/route", "") or "").splitlines()[1:]:
             parts = line.split()
             if len(parts) > 7 and parts[1] == "00000000" and parts[7] == "00000000":
                 out.add(parts[0])
     else:
-        for line in (read_file("/proc/net/ipv6_route", "") or "").splitlines():
+        for line in (read_file(net + "/ipv6_route", "") or "").splitlines():
             parts = line.split()
             if len(parts) > 9 and parts[0] == "0" * 32 and parts[1] == "00" and parts[9] != "lo":
                 out.add(parts[9])
@@ -1799,7 +1830,7 @@ def netns_reachability(pid, runtime, kf):
         ch = kf.fw_chains()
         texts = [t for c in list(ch["ip"].values()) + list(ch["nft"].values()) for t in c["rules"]]
         for d in os.listdir("/proc"):
-            if d.isdigit() and (read_file("/proc/%s/comm" % d, "") or "").strip() == "docker-proxy":
+            if d.isdigit() and (read_file("/proc/%s/comm" % d, "") or "").strip() == "docker-proxy" and kf.owns_pid(int(d)):
                 texts.append((read_file("/proc/%s/cmdline" % d, "") or "").replace("\0", " "))
         kf._publish_texts = [t for t in texts if re.search(r"--to-destination|dnat (ip )?to|-container-ip", t)]
     for ip in sorted(_netns_local_ips(pid)):
@@ -2968,14 +2999,14 @@ def _net(text):
         return None
 
 
-def ufw_named_sources():
+def ufw_named_sources(root="/"):
     """Allow rules of ufw with their comment, from user.rules and user6.rules (the only place
     ufw keeps comments; they never reach iptables): [{"ports": set or None for any, "ranges",
     "net", "rule", "source"}]. The formula writes "<rule name> from <source name> to <target>";
     any other comment is taken whole for both names. rule and source are None without a comment."""
     out = []
     for path in ("/etc/ufw/user.rules", "/etc/ufw/user6.rules"):
-        for line in (read_file(path, "") or "").splitlines():
+        for line in (read_file(in_root(root, path) if root != "/" else path, "") or "").splitlines():
             if not line.startswith("### tuple ###"):
                 continue
             tok = line.split()[3:]
@@ -3011,14 +3042,14 @@ def ufw_named_sources():
     return out
 
 
-def trusted_proxy_nets():
+def trusted_proxy_nets(root="/"):
     """[(network, what)] the web servers of the host take forwarded client addresses from, and
     the ports where nginx expects the PROXY protocol: (nets, ports). Read from configuration
     files only: nginx set_real_ip_from and listen ... proxy_protocol, Apache RemoteIPTrustedProxy
     and RemoteIPInternalProxy, GitLab trusted_proxies and real_ip_trusted_addresses."""
     nets, pp_ports = [], set()
     for conf in NGINX_CONFS:
-        text = read_config_tree("/", conf) if os.path.isfile(conf) else None
+        text = read_config_tree(root, conf) if os.path.isfile(in_root(root, conf)) else None
         if not text:
             continue
         for m in re.finditer(r"(?:^|[;{}])\s*set_real_ip_from\s+([^;\s]+)\s*;", text):
@@ -3031,16 +3062,16 @@ def trusted_proxy_nets():
                 pp_ports.add(int(pm.group(1)))
     apache = []
     for conf in ("/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf"):
-        if os.path.isfile(conf):
-            apache.append(read_config_tree("/", conf, include_re=r"(?mi)^\s*Include(?:Optional)?\s+(\S+)()") or "")
-    for extra in sorted(glob.glob("/etc/httpd/conf.d/*.conf")):
+        if os.path.isfile(in_root(root, conf)):
+            apache.append(read_config_tree(root, conf, include_re=r"(?mi)^\s*Include(?:Optional)?\s+(\S+)()") or "")
+    for extra in sorted(glob.glob(os.path.join(root, "etc/httpd/conf.d/*.conf"))):
         apache.append(re.sub(r"(?m)^\s*#[^\n]*", "", read_file(extra, "") or ""))
     for m in re.finditer(r"(?mi)^\s*RemoteIP(?:Trusted|Internal)Proxy\s+(.+)$", "\n".join(apache)):
         for word in m.group(1).split():
             n = _net(word)
             if n is not None:
                 nets.append((n, "Apache trusts forwarded addresses from %s" % word))
-    rb = re.sub(r"(?m)^\s*#[^\n]*", "", read_file("/etc/gitlab/gitlab.rb", "") or "")
+    rb = re.sub(r"(?m)^\s*#[^\n]*", "", read_file(in_root(root, "/etc/gitlab/gitlab.rb"), "") or "")
     for m in re.finditer(r"(?:gitlab_rails\['trusted_proxies'\]|nginx\['real_ip_trusted_addresses'\])\s*=\s*\[([^\]]*)\]", rb):
         for word in re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)):
             n = _net(word)
@@ -3049,12 +3080,12 @@ def trusted_proxy_nets():
     return nets, pp_ports
 
 
-def local_networks():
+def local_networks(pid=None, root="/"):
     """(private networks on loopback, bridge and container interfaces; the host's own addresses):
     a source inside them is local and needs no name. A public network on a bridge is not local:
     a provider's subnet holds other customers."""
     nets, own = [ipaddress.ip_network(u"127.0.0.0/8"), ipaddress.ip_network(u"::1/128")], set()
-    rc, out, _ = run(["ip", "-o", "addr", "show"])
+    rc, out, _ = run(_in_netns(["ip", "-o", "addr", "show"], pid))
     for line in (out or "").splitlines() if rc == 0 else []:
         m = re.match(r"^\d+:\s+(\S+)\s+inet6?\s+(\S+)", line)
         if not m:
@@ -3065,7 +3096,7 @@ def local_networks():
             continue
         own.add(iface.ip)
         name = m.group(1).split("@")[0]
-        if LOCAL_IFACE_RE.match(name) or os.path.isdir("/sys/class/net/%s/bridge" % name):
+        if LOCAL_IFACE_RE.match(name) or os.path.isdir(os.path.join(root, "sys/class/net/%s/bridge" % name)):
             if not iface.ip.is_link_local and iface.network.is_private:
                 nets.append(iface.network)
     return nets, own
@@ -3076,9 +3107,13 @@ class HostExposure(object):
     upper bound: a firewall or NAT in front of the host may close what looks open from here.
     Anything that cannot be determined counts as exposed."""
 
-    def __init__(self, host, kf):
+    def __init__(self, host, kf, guest=None):
         self.host = host
         self.kf = kf
+        self.guest = guest        # None for the host, else (name, pid) of an LXC/Incus guest seen from it
+        self.root = "/" if guest is None else "/proc/%d/root" % guest[1]
+        self.guests = []          # per running guest: {"name", "entry", "entry_points", "error", "exposure"}
+        self._guest_pids = {}     # guest name -> a pid in its own network namespace
         self.error = None
         self.listeners = {}       # port -> {"owners", "pids", "state", "detail", "class", "evidence"}
         self.containers = []      # {"id", "pid", "ns", "where", "runtime", "state", "detail", "entry", "evidence"}
@@ -3189,13 +3224,20 @@ class HostExposure(object):
     # --- collection -------------------------------------------------------------------------
 
     def _collect(self):
-        try:
-            own_ns = os.readlink("/proc/self/ns/net")
-        except OSError:
-            own_ns = None
+        gname, gpid = self.guest or (None, None)
+        net = "/proc/net" if gpid is None else "/proc/%d/net" % gpid
+        own_mnt = None
+        if gpid is not None:
+            own_ns = os.readlink("/proc/%d/ns/net" % gpid)       # unreadable: the guest cannot be judged
+            own_mnt = os.readlink("/proc/%d/ns/mnt" % gpid)
+        else:
+            try:
+                own_ns = os.readlink("/proc/self/ns/net")
+            except OSError:
+                own_ns = None
         sockets = {}              # inode -> set of (family, kind, port)
         for f in ("tcp", "tcp6"):
-            for line in (read_file("/proc/net/%s" % f, "") or "").splitlines()[1:]:
+            for line in (read_file("%s/%s" % (net, f), "") or "").splitlines()[1:]:
                 parts = line.split()
                 if len(parts) > 9 and parts[3] == "0A":
                     addr, port = parts[1].rsplit(":", 1)
@@ -3211,11 +3253,18 @@ class HostExposure(object):
                 continue
             pid = int(d)
             cg = read_file("/proc/%d/cgroup" % pid, "") or ""
-            if not self.host.is_container:
-                m = LXC_GUEST_RE.search(cg)
-                if m:
-                    self.lxc_guests.add(m.group(1))
-                    continue
+            m = LXC_GUEST_RE.search(cg)
+            if gname is not None:
+                if not m or m.group(1) != gname or ".monitor" in m.group(0):
+                    continue      # judging one guest: only its processes, not the host's monitor for it
+            elif not self.host.is_container and m:
+                self.lxc_guests.add(m.group(1))
+                try:
+                    if os.readlink("/proc/%d/ns/net" % pid) != own_ns and m.group(1) not in self._guest_pids:
+                        self._guest_pids[m.group(1)] = pid      # not the lxc.monitor process
+                except OSError:
+                    pass
+                continue
             try:
                 exe = os.path.basename(os.readlink("/proc/%d/exe" % pid).replace(" (deleted)", ""))
             except OSError:
@@ -3261,18 +3310,22 @@ class HostExposure(object):
                 continue
             if units is None:
                 units = {}
-                if which("systemctl"):
+                if gpid is not None:
+                    rc, out, _ = exec_in_root(gpid, gname, ["systemctl", "list-sockets", "--no-legend", "--no-pager"])
+                elif which("systemctl"):
                     rc, out, _ = run(["systemctl", "list-sockets", "--no-legend", "--no-pager"], timeout=10)
-                    for line in out.splitlines() if rc == 0 else []:
-                        parts = line.split()
-                        m = re.search(r":(\d+)$", parts[0]) if len(parts) >= 3 else None
-                        if m:
-                            units[int(m.group(1))] = parts[-1]
+                else:
+                    rc, out = 1, ""
+                for line in out.splitlines() if rc == 0 else []:
+                    parts = line.split()
+                    m = re.search(r":(\d+)$", parts[0]) if len(parts) >= 3 else None
+                    if m:
+                        units[int(m.group(1))] = parts[-1]
             for fam, kind, port in sockets[inode]:
                 unit = units.get(port, "")
                 names["sshd" if re.match(r"sshd?(@.*)?\.service$", unit) else (unit or "systemd socket")] = 0
         # containers with their own network namespace
-        for cid, pid in container_roots():
+        for cid, pid in (container_roots() if gpid is None else self._guest_containers(own_mnt)):
             try:
                 ns = os.readlink("/proc/%d/ns/net" % pid)
             except OSError:
@@ -3285,7 +3338,9 @@ class HostExposure(object):
                                     "where": where_label(cid, runtime, name), "state": state, "detail": detail,
                                     "entry": state == "open", "evidence": detail})
         v6_global = any(len(l.split()) > 5 and l.split()[3] == "00" and l.split()[5] != "lo"
-                        for l in (read_file("/proc/net/if_inet6", "") or "").splitlines())
+                        for l in (read_file(net + "/if_inet6", "") or "").splitlines())
+        if gpid is not None:
+            self._guest_sandboxes(own_ns)
         for inode, eps in sockets.items():
             for fam, kind, port in eps:
                 if kind == "loopback" or (fam == "ip6" and not v6_global):
@@ -3320,8 +3375,68 @@ class HostExposure(object):
                 if L["state"] == "restricted":
                     L["admitted"], L["unnamed"], L["proxy"] = [], 1, ("unnamed_source", "sources could not be read")
         self._container_ports()
-        self._accounts()
+        if gpid is None:
+            self._accounts()      # a guest's accounts are not entry points either; not read
+            self._judge_guests()
         self._entry_points()
+
+    def _guest_containers(self, guest_mnt):
+        """[(container id, pid)] of containers running inside the guest being judged, like
+        container_roots() on the host: one pid with a readable root per 64-hex id, not in the
+        guest's own mount namespace (shims)."""
+        name = self.guest[0]
+        cands = {}
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            pid = int(d)
+            cg = read_file("/proc/%d/cgroup" % pid, "") or ""
+            m = LXC_GUEST_RE.search(cg)
+            cm = CGROUP_ID_RE.search(cg)
+            if not m or m.group(1) != name or ".monitor" in m.group(0) or not cm:
+                continue
+            try:
+                if os.readlink("/proc/%d/ns/mnt" % pid) == guest_mnt or not os.path.isdir("/proc/%d/root/etc" % pid):
+                    continue
+            except OSError:
+                continue
+            if cm.group(1) not in cands or pid < cands[cm.group(1)]:
+                cands[cm.group(1)] = pid
+        return sorted(cands.items(), key=lambda kv: kv[1])
+
+    def _guest_sandboxes(self, guest_ns):
+        """Other network namespaces with a non-loopback interface inside the guest that are no
+        recognised container (nested guests, sandboxes): cannot be judged, so they count."""
+        known = set(c["ns"] for c in self.containers)
+        for ns, pids in self._ns_pids.items():
+            if ns in known or ns == guest_ns:
+                continue
+            dev = read_file("/proc/%d/net/dev" % pids[0], "") or ""
+            if [l for l in dev.splitlines()[2:] if ":" in l and l.split(":")[0].strip() != "lo"]:
+                self.containers.append({"id": None, "pid": pids[0], "ns": ns, "ips": set(), "runtime": "unknown",
+                                        "where": "network namespace of pid %d" % pids[0], "state": "open",
+                                        "detail": "own network namespace inside the guest, not a recognised container",
+                                        "entry": True, "evidence": "own network namespace inside the guest, not judged"})
+
+    def _judge_guests(self):
+        """Judge every running LXC/Incus guest by its own entry points, from the host. A guest
+        that cannot be read counts."""
+        for name in sorted(self.lxc_guests):
+            pid = self._guest_pids.get(name)
+            if pid is None:
+                g = {"name": name, "entry": True, "entry_points": [], "exposure": None,
+                     "error": "no process in its own network namespace found"}
+            elif not which("nsenter"):
+                g = {"name": name, "entry": True, "entry_points": [], "exposure": None, "error": "nsenter not available"}
+            else:
+                gx = HostExposure(self.host, guest_net(self.kf, name, pid), guest=(name, pid))
+                if gx.error:
+                    g = {"name": name, "entry": True, "entry_points": [], "exposure": None, "error": gx.error}
+                else:
+                    g = {"name": name, "entry": bool(gx.entry_points), "entry_points": gx.entry_points,
+                         "exposure": gx, "error": gx.evidence_error and "proxy evidence: %s" % gx.evidence_error}
+            log("guest %s: entry=%s %s" % (name, g["entry"], g["error"] or g["entry_points"]))
+            self.guests.append(g)
 
     def _limited_entry(self, cls, labelled, L):
         """Whether a service of a class, accepted only from particular sources through the host
@@ -3418,9 +3533,9 @@ class HostExposure(object):
         limited = dict((p, L) for p, L in self.listeners.items() if L["state"] == "restricted")
         if not limited:
             return
-        ufw = ufw_named_sources()
-        trusted, pp_ports = trusted_proxy_nets()
-        local, own = local_networks()
+        ufw = ufw_named_sources(self.root)
+        trusted, pp_ports = trusted_proxy_nets(self.root)
+        local, own = local_networks(self.kf.netns_pid, self.root)
 
         def is_local(net):
             if net.num_addresses == 1 and net.network_address in own:
@@ -3560,8 +3675,14 @@ class HostExposure(object):
         if other:
             ep.append("%d container(s) of a runtime that cannot be judged (%s)" % (
                 len(other), ", ".join(c["where"] for c in other[:3]) + (", ..." if len(other) > 3 else "")))
-        if self.lxc_guests:
-            ep.append("%d LXC/Incus guest(s) run on this kernel" % len(self.lxc_guests))
+        for g in self.guests:
+            if not g["entry"]:
+                continue          # nothing in the guest lets a stranger run code
+            if g["exposure"] is None or not g["entry_points"]:
+                ep.append("LXC/Incus guest %s could not be judged (%s)" % (g["name"], g["error"] or "unknown"))
+            else:
+                more = " (+%d more in the guest)" % (len(g["entry_points"]) - 1) if len(g["entry_points"]) > 1 else ""
+                ep.append("LXC/Incus guest %s: %s%s" % (g["name"], g["entry_points"][0], more))
         # CI runners and non-admin login accounts are collected and reported, but are not entry
         # points: the people behind them are trusted users, like those who log in over ssh.
         self.entry_points = ep
@@ -3601,6 +3722,18 @@ class HostExposure(object):
             else:
                 hostwide = True
         res = self._judge_ports(own_ports, hostwide, through_proxy)
+        if not instances and res[0] != "open":
+            # a kernel bug: the guests' listeners reach the same kernel
+            rank = {"closed": 0, "limited": 1, "proxy": 2, "open": 3}
+            for g in self.guests:
+                if g["exposure"] is None:
+                    return "open", "LXC/Incus guest %s could not be judged (%s)" % (g["name"], g["error"])
+                gr = g["exposure"]._judge_ports(set(), True, through_proxy)
+                if rank[gr[0]] > rank[res[0]]:
+                    res = (gr[0], "LXC/Incus guest %s: %s" % (g["name"], gr[1]))
+                    if gr[0] == "open":
+                        return res
+            return res
         if through_proxy and own_ports and not hostwide and res[0] not in ("open", "proxy"):
             # A port closed by the firewall or limited to named sources is like a loopback bind:
             # the application may still be served through a web listener of the host.
@@ -3657,7 +3790,12 @@ class HostExposure(object):
                                            "state": P["state"], "how": P["how"], "class": P["class"], "entry": P["entry"],
                                            "proxy_evidence": P["proxy_evidence"]} for P in c.get("ports", [])]}
                                for c in self.containers],
-                "lxc_guests": sorted(self.lxc_guests), "ci_runners": sorted(self.runners),
+                "lxc_guests": sorted(self.lxc_guests),
+                "guests": [{"name": g["name"], "entry": g["entry"], "entry_points": g["entry_points"], "error": g["error"],
+                            "open_ports": sorted(p for p, L in g["exposure"].listeners.items() if L["state"] == "open") if g["exposure"] else [],
+                            "limited_ports": sorted(p for p, L in g["exposure"].listeners.items() if L["state"] == "restricted") if g["exposure"] else []}
+                           for g in self.guests],
+                "ci_runners": sorted(self.runners),
                 "non_admin_accounts": self.accounts, "entry_points": self.entry_points}
 
     def summary(self):

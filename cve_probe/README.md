@@ -120,8 +120,19 @@ stranger may get code running on the host; a trusted but unprivileged user is no
    below); for web, application and unknown only when something shows or may hide a proxy in
    front (see "Proxy in front" below), for transfer only when a source has no name;
 3. a published Docker/podman container with a published port that is an entry point by the
-   table below; any container of a runtime that cannot be judged (Kubernetes pods); LXC/Incus
-   guests running on this kernel.
+   table below; any container of a runtime that cannot be judged (Kubernetes pods);
+4. a running LXC/Incus guest on this kernel that has an entry point itself by the rules above.
+   The host judges each guest from outside, read-only, without running anything in it: the
+   guest's processes by their cgroup, its listening sockets and routes from
+   `/proc/<pid>/net`, its firewall by `iptables-save` or `nft list ruleset` in its network
+   namespace (only when the kernel module is already loaded), its ufw comments and web server
+   configuration from its root, its socket units by `systemctl` inside it. Containers in the
+   guest are judged like the host's; another network namespace in the guest that is not a
+   recognised container counts. A guest that cannot be read counts. Virtual machines run their
+   own kernel and are not guests. `host_exposure.guests` lists each guest with its verdict.
+
+A remote kernel bug is judged on the guests' listening ports as well as the host's: they reach
+the same kernel.
 
 A published container port is judged by how it reaches the container, read from the rules and
 processes present; `host_exposure.containers[].ports` carries the result per port.

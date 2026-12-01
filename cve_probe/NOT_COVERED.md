@@ -34,6 +34,8 @@ Add a row when a CVE or a batch is assessed and rejected. Move a row out when it
 |-------|-------------|
 | the probe sees only the host: a provider firewall, security group or NAT in front is invisible | exposure is an upper bound; a host can look open and be closed, never the reverse |
 | accept rules under conditions the probe does not evaluate (packet marks set by Cilium or kube-proxy, rate limits) count as open | Kubernetes nodes show every port as open |
+| a guest is judged by its own firewall; the host's forward rules and a provider firewall in front of the guest are not read | a guest whose services are limited only on the host side counts as reachable |
+| a guest's CVE findings are not part of the host's report | only whether a stranger can reach the guest decides; the guest's own probe reports its bugs |
 | an unused trust store is recognised only for Redis, Valkey, KeyDB and Memcached containers, and from the processes running at that moment | RabbitMQ, databases and other servers that could make outgoing TLS links keep the finding even when no such link is configured; a container that only now and then starts a client is judged unused |
 | trusted but unprivileged actors are not an entry point: CI runners, non-admin login accounts, file transfer users from named sources | a host where such a person or a job from a foreign repository could use a local bug is major, not critical; `ci_runners` and `non_admin_accounts` are still listed |
 | where Docker or podman manages the firewall, the forward path (`DOCKER-USER`, ufw route rules) is not read | a container port published through a DNAT rule counts as open to any source even when a forward rule limits it |
