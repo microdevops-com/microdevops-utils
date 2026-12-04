@@ -19,6 +19,7 @@ Add a row when a CVE or a batch is assessed and rejected. Move a row out when it
 | kernel SCTP flaw (no CVE id) | second half of the NGINX2Root chain: nginx worker to root, container escape | evidence only | no CVE id, no affected range, no fixed kernel version to compare with; details withheld by the reporter. The `sctp` module state (loadable, loaded, blocked) is printed on vulnerable and restricted nginx findings | 2026-11-19 | it gets a CVE id and vendor kernel versions: then a kernel rule with `sctp` as the module mitigation |
 | Angie, freenginx, Tengine | nginx forks, for the NGINX2Root CVEs | not covered | not in use here; each has its own version numbers and fix releases and would need its own table. OpenResty is covered (binary `nginx`, nginx version in the banner). An unknown fork named `nginx` shows as `unknown`; Angie is not discovered at all | 2026-11-19 | a fork is deployed |
 | CVE-2025-39682 | kernel TLS zero-copy bug | not covered | only the 6.8 series was affected and the fix shipped before the Copy Fail fix, so any host fixed for Copy Fail has it | 2026-10-27 | never |
+| CVE-2026-139281 | kernel IPv6 conntrack: fragment reassembly stores an offset in 8 bits, a long extension-header chain makes conntrack see a different transport tuple than the one delivered (upstream example: tracked as UDP 53, delivered to UDP 9999) | not covered | a firewall bypass over IPv6, no code execution; Debian bookworm and trixie have no fixed package (fixed upstream in 7.4-rc1) | 2026-12-04 | distributions ship fixed kernels, or the bypass is shown for TCP |
 
 ## Covered, with a known limit
 
@@ -33,6 +34,7 @@ Add a row when a CVE or a batch is assessed and rejected. Move a row out when it
 | limit | consequence |
 |-------|-------------|
 | the probe sees only the host: a provider firewall, security group or NAT in front is invisible | exposure is an upper bound; a host can look open and be closed, never the reverse |
+| CVE-2026-139281 (not covered, see above): on a vulnerable kernel the IPv6 firewall can be bypassed by crafted fragments | a port that only the IPv6 firewall closes may be reachable when the host accepts any other port from anyone over IPv6; services that need no IPv6 are best bound to IPv4 or loopback |
 | accept rules under conditions the probe does not evaluate (packet marks set by Cilium or kube-proxy, rate limits) count as open | Kubernetes nodes show every port as open |
 | an operator confirmation (`cve_probe_exposure.json`) is trusted, not checked | the probe does not verify that authentication is in place or that it covers every path to the application; another path, such as an application that also reads incoming mail, is not seen |
 | a guest is judged by its own firewall; the host's forward rules and a provider firewall in front of the guest are not read | a guest whose services are limited only on the host side counts as reachable |
