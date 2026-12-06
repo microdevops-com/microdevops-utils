@@ -208,9 +208,11 @@ A source is named only when the address the loaded rules accept is found in `use
 comment, so a stale file names nothing. The host's own addresses and private networks on its
 bridge and container interfaces need no name. A host name in a comment is not evidence, and
 neither is a role word such as `proxy` or `lb`: such a server is usually admitted as a client.
-Exec services, and telephony, messaging, media and document servers, count as entry points
-whoever is admitted. A transfer service (FTP, syncthing) limited to named sources does not: its
-users are those sources.
+Exec services, and telephony, messaging and document servers, count as entry points whoever is
+admitted: a named source such as a SIP trunk, an SMS centre or the web application in front
+relays content from anyone. A media server follows the names like a web service, since its
+streams come from the devices admitted to it. A transfer service (FTP, syncthing) limited to
+named sources is not an entry point either: its users are those sources.
 
 Forwarders count by what they carry. `haproxy` is judged per bound port from its configuration
 (the `-f` files of the master process; the worker is chrooted): mode http with servers is web;

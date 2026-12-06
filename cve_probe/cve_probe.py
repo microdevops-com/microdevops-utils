@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import date, datetime
 
-VERSION = "1.22"
+VERSION = "1.23"
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CONFIRM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cve_probe_exposure.json")
 GUEST_CONFIRM_FILE = "/opt/microdevops/cve_probe/cve_probe_exposure.json"   # read inside a guest's root
@@ -2853,6 +2853,10 @@ SERVICE_CLASS_RE = [
 JAVA_DATA_RE = re.compile(r"kafka\.Kafka|org\.apache\.zookeeper|org\.elasticsearch|org\.opensearch|org\.apache\.cassandra")
 SERVICE_LABEL = {"asterisk": "telephony service", "bearerbox": "messaging gateway", "smsbox": "messaging gateway",
                  "evostreamms": "media server", "coolwsd": "document server"}
+# Labelled services that count as an entry point whoever is admitted: a named source (a SIP trunk,
+# an SMS centre, the web application in front) relays content from anyone. A media server is not
+# among them: its streams come from the devices admitted to it, so it follows the names.
+RELAYED_LABELS = ("telephony service", "messaging gateway", "document server")
 ENTRY_CLASSES = ("web", "application", "transfer", "exec", "unknown")
 PROXIED_CLASSES = ("web", "application", "unknown")      # may carry a request on to an application
 APP_PATH_RE = re.compile(r"^/(srv|opt|home|var/www|usr/local|app|data)/")
@@ -3504,7 +3508,7 @@ class HostExposure(object):
 
     def _limited_entry(self, cls, labelled, L):
         """Whether a service of a class, accepted only from particular sources through the host
-        listener L, is an entry point for foreign code."""
+        listener L, is an entry point for foreign code. labelled: a service in RELAYED_LABELS."""
         kind = (L["proxy"] or ("unnamed_source", ""))[0]
         if cls not in ENTRY_CLASSES:
             return False
@@ -3550,7 +3554,7 @@ class HostExposure(object):
             for cport, how in sorted(pubs.items()):
                 got = self.inside(sorted(c["ips"])[0], cport)
                 cls, ev = (got[0], got[1]) if got else (None, "listener inside not identified")
-                labelled = ev.split()[0] in SERVICE_LABEL
+                labelled = SERVICE_LABEL.get(ev.split()[0]) in RELAYED_LABELS
                 dnat = [h for h in how if h[0] == "dnat" and not loop(h[1])]
                 socks = [h for h in how if h[0] == "socket" and not loop(h[1])]
                 P = {"container_port": cport, "class": cls, "host_ip": "", "host_port": None, "proxy_evidence": None}
@@ -3714,18 +3718,19 @@ class HostExposure(object):
                 ep.append("service open to any source (%s)" % what)
             elif L["state"] == "restricted" and L["class"] in ENTRY_CLASSES:
                 label = next((SERVICE_LABEL[o] for o in sorted(L["owners"]) if o in SERVICE_LABEL), None)
+                relayed = label in RELAYED_LABELS
                 kind, ptext = L["proxy"] or ("unnamed_source", "")
-                if L["class"] in PROXIED_CLASSES and not label:
+                if L["class"] in PROXIED_CLASSES and not relayed:
                     # counts only for what may sit in front of it
                     if kind == "none":
                         continue
                     if kind != "unnamed_source":
-                        ep.append("%s service behind a proxy (%s; %s)" % (
-                            {"web": "web or application", "application": "application", "unknown": "unclassified"}[L["class"]],
-                            what, ptext))
+                        ep.append("%s behind a proxy (%s; %s)" % (
+                            label or {"web": "web or application service", "application": "application service",
+                                      "unknown": "unclassified service"}[L["class"]], what, ptext))
                         continue
                     what = "%s; %s" % (what, ptext) if ptext else what
-                if not self._limited_entry(L["class"], bool(label), L):
+                if not self._limited_entry(L["class"], relayed, L):
                     continue      # a file transfer service whose users are all named sources
                 if L["class"] == "exec":
                     ep.append("service that runs commands by design (%s)" % what)
