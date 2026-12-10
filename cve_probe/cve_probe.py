@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import date, datetime
 
-VERSION = "1.23"
+VERSION = "1.24"
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CONFIRM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cve_probe_exposure.json")
 GUEST_CONFIRM_FILE = "/opt/microdevops/cve_probe/cve_probe_exposure.json"   # read inside a guest's root
@@ -3174,7 +3174,7 @@ class HostExposure(object):
         self.guest = guest        # None for the host, else (name, pid) of an LXC/Incus guest seen from it
         self.root = "/" if guest is None else "/proc/%d/root" % guest[1]
         self.guests = []          # per running guest: {"name", "entry", "entry_points", "error", "exposure"}
-        self._guest_pids = {}     # guest name -> a pid in its own network namespace
+        self._guest_procs = {}    # guest name -> {pid: (start time, parent pid)}, monitor processes excluded
         self.error = None
         self.listeners = {}       # port -> {"owners", "pids", "state", "detail", "class", "evidence"}
         self.containers = []      # {"id", "pid", "ns", "where", "runtime", "state", "detail", "entry", "evidence"}
@@ -3320,11 +3320,10 @@ class HostExposure(object):
                     continue      # judging one guest: only its processes, not the host's monitor for it
             elif not self.host.is_container and m:
                 self.lxc_guests.add(m.group(1))
-                try:
-                    if os.readlink("/proc/%d/ns/net" % pid) != own_ns and m.group(1) not in self._guest_pids:
-                        self._guest_pids[m.group(1)] = pid      # not the lxc.monitor process
-                except OSError:
-                    pass
+                if ".monitor" not in m.group(0):
+                    st = (read_file("/proc/%d/stat" % pid, "") or "").rsplit(")", 1)[-1].split()
+                    if len(st) > 19 and st[1].isdigit() and st[19].isdigit():
+                        self._guest_procs.setdefault(m.group(1), {})[pid] = (int(st[19]), int(st[1]))
                 continue
             try:
                 exe = os.path.basename(os.readlink("/proc/%d/exe" % pid).replace(" (deleted)", ""))
@@ -3485,14 +3484,41 @@ class HostExposure(object):
                                         "detail": "own network namespace inside the guest, not a recognised container",
                                         "entry": True, "evidence": "own network namespace inside the guest, not judged"})
 
+    def _guest_init(self, name, host_ns):
+        """(pid, error) of the guest's init: the oldest of its processes whose parent is outside
+        the guest (lxc-start or the Incus monitor), so never a process of a container nested
+        in it, whatever the pid order after a wrap-around. Where the kernel shows NSpid it must
+        be pid 1 one level below the host. Its root and network namespace are what the guest is
+        judged through; anything unexpected is an error, and the guest then counts."""
+        procs = self._guest_procs.get(name, {})
+        cands = sorted((st, pid) for pid, (st, ppid) in procs.items() if ppid not in procs)
+        if not cands:
+            return None, "guest init process not found"
+        pid = cands[0][1]
+        m = re.search(r"^NSpid:\s*(.*)$", read_file("/proc/%d/status" % pid, "") or "", re.M)
+        own = re.search(r"^NSpid:\s*(.*)$", read_file("/proc/self/status", "") or "", re.M)
+        if m and own and (m.group(1).split()[-1] != "1" or len(m.group(1).split()) != len(own.group(1).split()) + 1):
+            return None, "guest init process not found (oldest process %d is not pid 1 of the guest)" % pid
+        try:
+            if os.readlink("/proc/%d/ns/net" % pid) == host_ns:
+                return None, "guest shares the host's network namespace"
+        except OSError:
+            return None, "guest init process %d not readable" % pid
+        if not os.path.isdir("/proc/%d/root/etc" % pid):
+            return None, "guest root not readable through pid %d" % pid
+        return pid, None
+
     def _judge_guests(self):
         """Judge every running LXC/Incus guest by its own entry points, from the host. A guest
         that cannot be read counts."""
+        try:
+            host_ns = os.readlink("/proc/self/ns/net")
+        except OSError:
+            host_ns = None
         for name in sorted(self.lxc_guests):
-            pid = self._guest_pids.get(name)
+            pid, why = self._guest_init(name, host_ns)
             if pid is None:
-                g = {"name": name, "entry": True, "entry_points": [], "exposure": None,
-                     "error": "no process in its own network namespace found"}
+                g = {"name": name, "entry": True, "entry_points": [], "exposure": None, "error": why, "init_pid": None}
             elif not which("nsenter"):
                 g = {"name": name, "entry": True, "entry_points": [], "exposure": None, "error": "nsenter not available"}
             else:
@@ -3502,7 +3528,7 @@ class HostExposure(object):
                 else:
                     g = {"name": name, "entry": bool(gx.entry_points), "entry_points": gx.entry_points,
                          "exposure": gx, "error": gx.evidence_error and "proxy evidence: %s" % gx.evidence_error,
-                         "confirmed_ports": sorted(gx.confirmed)}
+                         "confirmed_ports": sorted(gx.confirmed), "init_pid": pid}
             log("guest %s: entry=%s %s" % (name, g["entry"], g["error"] or g["entry_points"]))
             self.guests.append(g)
 
@@ -3884,7 +3910,7 @@ class HostExposure(object):
                                   "entries": [dict((k, e[k]) for k in ("ports", "reason", "until", "state", "error"))
                                               for e in self.confirmations]},
                 "guests": [{"name": g["name"], "entry": g["entry"], "entry_points": g["entry_points"], "error": g["error"],
-                            "confirmed_ports": g.get("confirmed_ports", []),
+                            "confirmed_ports": g.get("confirmed_ports", []), "init_pid": g.get("init_pid"),
                             "open_ports": sorted(p for p, L in g["exposure"].listeners.items() if L["state"] == "open") if g["exposure"] else [],
                             "limited_ports": sorted(p for p, L in g["exposure"].listeners.items() if L["state"] == "restricted") if g["exposure"] else []}
                            for g in self.guests],
