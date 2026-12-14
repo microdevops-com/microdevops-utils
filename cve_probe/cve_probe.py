@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import date, datetime
 
-VERSION = "1.25"
+VERSION = "1.26"
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CONFIRM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cve_probe_exposure.json")
 GUEST_CONFIRM_FILE = "/opt/microdevops/cve_probe/cve_probe_exposure.json"   # read inside a guest's root
@@ -641,7 +641,7 @@ class KernelFacts(object):
         ipt = ch[fam]
         for k, c in ipt.items():
             if c.get("hook") == "input" and k[1] in ("filter", "mangle", "security"):
-                results.append(_walk_base(ipt, k, lambda t: _ipt_cond(t, port, pub, pub_addrs), "iptables", sources))
+                results.append(_walk_base(ipt, k, lambda t: _ipt_cond(t, port, pub, pub_addrs, self.ipset_ports), "iptables", sources))
         nft = ch["nft"]
         xt_seen = bool(ipt)
         for k, c in nft.items():
@@ -665,6 +665,34 @@ class KernelFacts(object):
         self._reach[key] = out
         self._reach_src[key] = sources if out[0] == "restricted" else []
         return out
+
+    def ipset_ports(self, name):
+        """TCP destination ports held by an ipset of a port type (bitmap:port, hash:ip,port,
+        hash:net,port), read with `ipset list` only when ip_set is already loaded; None when the
+        set cannot be read or holds no ports, so a rule matching it stays unevaluated."""
+        cache = self.__dict__.setdefault("_ipsets", {})
+        if name in cache:
+            return cache[name]
+        cache[name] = None
+        if not re.match(r"^[\w.:-]+$", name) or "ip_set" not in self.loaded or not which("ipset"):
+            return None
+        rc, out, _ = run(_in_netns(["ipset", "list", name], getattr(self, "netns_pid", None)), timeout=10)
+        m = re.search(r"^Type:\s*(\S+)", out or "", re.M)
+        if rc != 0 or not m or not re.match(r"^(bitmap:port|hash:(ip|net),port)$", m.group(1)):
+            return None
+        ports, members = set(), (out.split("Members:", 1) + [""])[1]
+        for line in members.splitlines():
+            line = line.strip().split()[0] if line.strip() else ""
+            pm = re.search(r"(?:^|,)(?:(tcp|udp|sctp|udplite|icmp\w*):)?(\d+)(?:-(\d+))?$", line)
+            if not pm:
+                if line:
+                    return None   # a member not understood: the whole set is unknown
+                continue
+            if pm.group(1) in (None, "tcp"):
+                a = int(pm.group(2))
+                ports.update(range(a, int(pm.group(3) or a) + 1))
+        cache[name] = (m.group(1), ports)
+        return cache[name]
 
     def public_addrs(self, fam, pub):
         """Addresses on the interfaces with a default route, where traffic from outside arrives;
@@ -1032,6 +1060,14 @@ def _port_in(spec, port):
     return False
 
 
+# Cilium's accept for packets carrying its proxy mark (0x200/0xf00). Cilium sets that mark only
+# on packets it redirects to its own proxies (TPROXY to a proxy socket, or a proxy's transparent
+# socket), which are delivered to that socket and never to another listener; so for the ports the
+# probe judges it accepts nothing. Recognised by chain and comment, since an iptables older than
+# the one Cilium wrote the rule with lists it without the mark match.
+CILIUM_PROXY_ACCEPT = "cilium: ACCEPT for proxy traffic"
+
+
 def _dest_limits(dest, verdict, pub_addrs):
     """How an accept limited to destination dest counts: "limited" when dest is a non-public
     range (private, shared, link-local) holding none of the addresses traffic from outside
@@ -1047,7 +1083,7 @@ def _dest_limits(dest, verdict, pub_addrs):
     return "limited"
 
 
-def _ipt_cond(text, port, pub, pub_addrs=None):
+def _ipt_cond(text, port, pub, pub_addrs=None, ipset=None):
     """One iptables rule seen by a new inbound TCP packet to port from a non-loopback
     interface: None when it cannot match, else {"src", "extra", "verdict", "target"}. src: the
     rule is limited to particular sources (or to an interface without a default route); extra:
@@ -1056,6 +1092,8 @@ def _ipt_cond(text, port, pub, pub_addrs=None):
         tok = shlex.split(text)
     except ValueError:
         return {"src": False, "extra": True, "verdict": "accept", "target": None}
+    if len(tok) > 1 and tok[1] == "CILIUM_INPUT" and CILIUM_PROXY_ACCEPT in tok and tok[-2:] == ["-j", "ACCEPT"]:
+        return None           # Cilium's proxy-mark accept: never a packet for the judged port
     r = {"src": False, "extra": False, "verdict": None, "target": None, "srcs": []}
     dests = []                # destination networks the rule is limited to
     i, neg = 2, False
@@ -1089,8 +1127,16 @@ def _ipt_cond(text, port, pub, pub_addrs=None):
             i += 1
         elif t == "--match-set":
             flags = tok[i + 2] if i + 2 < len(tok) else ""
-            r["src" if ("src" in flags.split(",") and not neg) else "extra"] = True
-            r["srcs"].append(("other", "ipset"))
+            fl = flags.split(",")
+            info = ipset(val) if ipset and not neg and fl[-1:] == ["dst"] and "src" not in fl else None
+            if info is not None:
+                # a set of destination ports: a port not in it cannot match this rule
+                if port not in info[1]:
+                    return None
+                r["extra"] = True
+            else:
+                r["src" if ("src" in fl and not neg) else "extra"] = True
+                r["srcs"].append(("other", "ipset"))
             i += 2
         elif t in ("-i", "--in-interface"):
             is_lo = val == "lo"
@@ -1156,6 +1202,8 @@ NFT_VERDICT_RE = re.compile(r"\b(?:(jump|goto)\s+(\S+)|(accept|drop|return)|(rej
 
 def _nft_cond(text, port, fam, pub, pub_addrs=None):
     """Same as _ipt_cond for one nft rule of an ip, ip6 or inet table."""
+    if 'comment "%s"' % CILIUM_PROXY_ACCEPT in text and re.search(r"\baccept\b", text):
+        return None           # Cilium's proxy-mark accept, see CILIUM_PROXY_ACCEPT
     t = NFT_COMMENT_RE.sub("", text)
     if "vmap" in t:
         if re.search(r"ct state vmap", t) and not re.search(r"\bnew\s*:", t):

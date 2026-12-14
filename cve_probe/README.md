@@ -353,7 +353,13 @@ Node.js:
    non-public destination that traffic from outside cannot reach (`-d` or `ip daddr` with a
    private, shared or link-local range holding none of the addresses on the default-route
    interfaces, such as a node-local DNS address), or none at all: `restricted`. A drop limited
-   to a destination is not evaluated. IPv6 is checked when the host has a global IPv6 address. Containers: a DNAT or
+   to a destination is not evaluated. Cilium's `CILIUM_INPUT` accept "cilium: ACCEPT for proxy
+   traffic" is skipped: it matches only packets Cilium redirects to its own proxy sockets, and it
+   is recognised by its comment because an older host iptables lists it without the mark match.
+   Any other accept that matches a packet mark is not evaluated, so it counts as open.
+   An accept matching a destination-port ipset (`--match-set <set> dst`, kube-proxy's health-check
+   and node ports) is skipped for a port not in the set, read with `ipset list` when `ip_set` is
+   already loaded; a port in the set, or a set that cannot be read, counts as open. IPv6 is checked when the host has a global IPv6 address. Containers: a DNAT or
    docker-proxy rule to the container address, or a runtime other than Docker/podman, counts as
    open; a Docker/podman container that publishes nothing is `restricted`.
 

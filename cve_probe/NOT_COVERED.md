@@ -36,7 +36,7 @@ Add a row when a CVE or a batch is assessed and rejected. Move a row out when it
 |-------|-------------|
 | the probe sees only the host: a provider firewall, security group or NAT in front is invisible | exposure is an upper bound; a host can look open and be closed, never the reverse |
 | CVE-2026-139281 (not covered, see above): on a vulnerable kernel the IPv6 firewall can be bypassed by crafted fragments | a port that only the IPv6 firewall closes may be reachable when the host accepts any other port from anyone over IPv6; services that need no IPv6 are best bound to IPv4 or loopback |
-| accept rules under conditions the probe does not evaluate (packet marks set by Cilium or kube-proxy, rate limits) count as open | Kubernetes nodes show every port as open |
+| accept rules under conditions the probe does not evaluate (packet marks other than Cilium's proxy mark, rate limits) count as open | a host that accepts by a mark it sets itself shows those ports as open; a port that Cilium's own Envoy proxy serves is not recognised as reached through the proxy mark |
 | an operator confirmation (`cve_probe_exposure.json`) is trusted, not checked | the probe does not verify that authentication is in place or that it covers every path to the application; another path, such as an application that also reads incoming mail, is not seen |
 | a guest is judged by its own firewall; the host's forward rules and a provider firewall in front of the guest are not read | a guest whose services are limited only on the host side counts as reachable |
 | a guest's CVE findings are not part of the host's report | only whether a stranger can reach the guest decides; the guest's own probe reports its bugs |
