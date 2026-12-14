@@ -349,8 +349,11 @@ Node.js:
    the input hook of every table (iptables-save, ip6tables-save, nft) as a new connection from
    an outside interface. An accept with no source condition, an accept policy, or anything the
    probe cannot evaluate means open to any source: `vulnerable`. Only source-limited accepts
-   (`-s`, ipset, `ip saddr`, or an interface without a default route) or none at all:
-   `restricted`. IPv6 is checked when the host has a global IPv6 address. Containers: a DNAT or
+   (`-s`, ipset, `ip saddr`, or an interface without a default route), accepts limited to a
+   non-public destination that traffic from outside cannot reach (`-d` or `ip daddr` with a
+   private, shared or link-local range holding none of the addresses on the default-route
+   interfaces, such as a node-local DNS address), or none at all: `restricted`. A drop limited
+   to a destination is not evaluated. IPv6 is checked when the host has a global IPv6 address. Containers: a DNAT or
    docker-proxy rule to the container address, or a runtime other than Docker/podman, counts as
    open; a Docker/podman container that publishes nothing is `restricted`.
 

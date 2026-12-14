@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import date, datetime
 
-VERSION = "1.24"
+VERSION = "1.25"
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CONFIRM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cve_probe_exposure.json")
 GUEST_CONFIRM_FILE = "/opt/microdevops/cve_probe/cve_probe_exposure.json"   # read inside a guest's root
@@ -636,11 +636,12 @@ class KernelFacts(object):
             return self._reach[key]
         ch = self.fw_chains()
         pub = _default_ifaces(fam, self.netns_pid)
+        pub_addrs = self.public_addrs(fam, pub)
         results, sources = [], []
         ipt = ch[fam]
         for k, c in ipt.items():
             if c.get("hook") == "input" and k[1] in ("filter", "mangle", "security"):
-                results.append(_walk_base(ipt, k, lambda t: _ipt_cond(t, port, pub), "iptables", sources))
+                results.append(_walk_base(ipt, k, lambda t: _ipt_cond(t, port, pub, pub_addrs), "iptables", sources))
         nft = ch["nft"]
         xt_seen = bool(ipt)
         for k, c in nft.items():
@@ -650,7 +651,7 @@ class KernelFacts(object):
                 continue
             if xt_seen and k[0] in ("ip", "ip6") and k[2] in ("INPUT",):
                 continue          # iptables-nft table, already judged from iptables-save
-            results.append(_walk_base(nft, k, lambda t: _nft_cond(t, port, fam, pub), "nft", sources))
+            results.append(_walk_base(nft, k, lambda t: _nft_cond(t, port, fam, pub, pub_addrs), "nft", sources))
         if not results:
             out = ("open", "no firewall rules on the input hook")
         elif any(r[0] == "closed" for r in results):
@@ -664,6 +665,26 @@ class KernelFacts(object):
         self._reach[key] = out
         self._reach_src[key] = sources if out[0] == "restricted" else []
         return out
+
+    def public_addrs(self, fam, pub):
+        """Addresses on the interfaces with a default route, where traffic from outside arrives;
+        None when they cannot be listed (a destination condition then stays unevaluated)."""
+        cache = self.__dict__.setdefault("_pub_addrs", {})
+        if fam not in cache:
+            rc, out, _ = run(_in_netns(["ip", "-o", "addr", "show"], getattr(self, "netns_pid", None)))
+            if rc != 0:
+                cache[fam] = None
+            else:
+                addrs = set()
+                for line in out.splitlines():
+                    m = re.match(r"^\d+:\s+(\S+)\s+inet(6?)\s+(\S+)", line)
+                    if m and m.group(1).split("@")[0] in pub and (m.group(2) == "6") == (fam == "ip6"):
+                        try:
+                            addrs.add(ipaddress.ip_interface(m.group(3)).ip)
+                        except ValueError:
+                            pass
+                cache[fam] = addrs
+        return cache[fam]
 
     def port_sources(self, fam, port):
         """Source conditions of the limited accepts for a restricted port: a list with, per
@@ -1011,7 +1032,22 @@ def _port_in(spec, port):
     return False
 
 
-def _ipt_cond(text, port, pub):
+def _dest_limits(dest, verdict, pub_addrs):
+    """How an accept limited to destination dest counts: "limited" when dest is a non-public
+    range (private, shared, link-local) holding none of the addresses traffic from outside
+    arrives at, such as a node-local DNS address or a service IP; "extra" (not evaluated, so
+    open for an accept) otherwise, also for any public destination, which may be routed to the
+    host on another interface. A drop or return limited to a destination stays unevaluated:
+    with several public addresses it does not cover them all."""
+    net = _net(dest)
+    if verdict in ("drop", "return") or net is None or pub_addrs is None or net.prefixlen == 0 or net.is_global:
+        return "extra"
+    if any(a.version == net.version and a in net for a in pub_addrs):
+        return "extra"
+    return "limited"
+
+
+def _ipt_cond(text, port, pub, pub_addrs=None):
     """One iptables rule seen by a new inbound TCP packet to port from a non-loopback
     interface: None when it cannot match, else {"src", "extra", "verdict", "target"}. src: the
     rule is limited to particular sources (or to an interface without a default route); extra:
@@ -1021,6 +1057,7 @@ def _ipt_cond(text, port, pub):
     except ValueError:
         return {"src": False, "extra": True, "verdict": "accept", "target": None}
     r = {"src": False, "extra": False, "verdict": None, "target": None, "srcs": []}
+    dests = []                # destination networks the rule is limited to
     i, neg = 2, False
     while i < len(tok):
         t = tok[i]
@@ -1067,6 +1104,12 @@ def _ipt_cond(text, port, pub):
             i += 1
         elif t in ("-o", "--out-interface"):
             return None
+        elif t in ("-d", "--destination"):
+            if neg:
+                r["extra"] = True
+            elif val not in ("0.0.0.0/0", "::/0"):
+                dests.append(val)
+            i += 1
         elif t in ("--dport", "--dports", "--destination-port", "--destination-ports", "--ports"):
             if _port_in(val.replace(":", "-") if "," not in val else val, port) == neg:
                 return None
@@ -1097,13 +1140,21 @@ def _ipt_cond(text, port, pub):
             r["extra"] = True
         neg = False
         i += 1
-    return r if r["verdict"] else None
+    if not r["verdict"]:
+        return None
+    for d in dests:
+        if _dest_limits(d, r["verdict"], pub_addrs) == "limited":
+            r["src"] = True
+            r["srcs"].append(("other", "destination %s" % d))
+        else:
+            r["extra"] = True
+    return r
 
 
 NFT_VERDICT_RE = re.compile(r"\b(?:(jump|goto)\s+(\S+)|(accept|drop|return)|(reject)(?:\s+with\s+.*)?)\s*$")
 
 
-def _nft_cond(text, port, fam, pub):
+def _nft_cond(text, port, fam, pub, pub_addrs=None):
     """Same as _ipt_cond for one nft rule of an ip, ip6 or inet table."""
     t = NFT_COMMENT_RE.sub("", text)
     if "vmap" in t:
@@ -1145,6 +1196,11 @@ def _nft_cond(text, port, fam, pub):
     if ifm and not ifm.group(1) and ifm.group(2) not in pub:
         r["src"] = True
         r["srcs"].append(("iface", ifm.group(2)))
+    dm = re.search(r"\bip6? daddr\s+(?!!=)([0-9a-fA-F:.]+(?:/\d+)?)(?=\s|$)", body)
+    if dm and _dest_limits(dm.group(1), verdict, pub_addrs) == "limited":
+        r["src"] = True
+        r["srcs"].append(("other", "destination %s" % dm.group(1)))
+        body = body[:dm.start()] + " " + body[dm.end():]
     rest = body
     for rx in (r"\bcounter(\s+packets\s+\d+\s+bytes\s+\d+)?", r"\b(?:tcp|th) dport\s+(!=\s+)?(\{[^}]*\}|\S+)",
                r"\bmeta l4proto\s+(\{[^}]*\}|\S+)", r"\bip protocol\s+\S+", r"\bip6 nexthdr\s+\S+",
