@@ -359,7 +359,10 @@ Node.js:
    Any other accept that matches a packet mark is not evaluated, so it counts as open.
    An accept matching a destination-port ipset (`--match-set <set> dst`, kube-proxy's health-check
    and node ports) is skipped for a port not in the set, read with `ipset list` when `ip_set` is
-   already loaded; a port in the set, or a set that cannot be read, counts as open. IPv6 is checked when the host has a global IPv6 address. Containers: a DNAT or
+   already loaded. Without an ipset tool on the host, the binary of a process in the same network
+   that has one (kube-proxy, a Cilium or Calico agent) is run in that process's mount namespace.
+   A port in the set counts as open, and so does a set that cannot be read; the evidence then
+   says so. IPv6 is checked when the host has a global IPv6 address. Containers: a DNAT or
    docker-proxy rule to the container address, or a runtime other than Docker/podman, counts as
    open; a Docker/podman container that publishes nothing is `restricted`.
 

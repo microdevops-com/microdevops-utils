@@ -27,7 +27,7 @@ import sys
 import time
 from datetime import date, datetime
 
-VERSION = "1.26"
+VERSION = "1.27"
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CONFIRM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cve_probe_exposure.json")
 GUEST_CONFIRM_FILE = "/opt/microdevops/cve_probe/cve_probe_exposure.json"   # read inside a guest's root
@@ -674,9 +674,13 @@ class KernelFacts(object):
         if name in cache:
             return cache[name]
         cache[name] = None
-        if not re.match(r"^[\w.:-]+$", name) or "ip_set" not in self.loaded or not which("ipset"):
+        if not re.match(r"^[\w.:-]+$", name) or "ip_set" not in self.loaded:
             return None
-        rc, out, _ = run(_in_netns(["ipset", "list", name], getattr(self, "netns_pid", None)), timeout=10)
+        rc, out = 1, ""
+        if which("ipset"):
+            rc, out, _ = run(_in_netns(["ipset", "list", name], getattr(self, "netns_pid", None)), timeout=10)
+        if rc != 0:
+            rc, out = self._ipset_via_container(name)
         m = re.search(r"^Type:\s*(\S+)", out or "", re.M)
         if rc != 0 or not m or not re.match(r"^(bitmap:port|hash:(ip|net),port)$", m.group(1)):
             return None
@@ -693,6 +697,39 @@ class KernelFacts(object):
                 ports.update(range(a, int(pm.group(3) or a) + 1))
         cache[name] = (m.group(1), ports)
         return cache[name]
+
+    def _ipset_via_container(self, name):
+        """(rc, output) of `ipset list name` run with the ipset binary of a process in the same
+        network namespace that has one in its own root (kube-proxy, a Cilium or Calico agent),
+        inside that process's mount and network namespaces: the host often has no ipset tool."""
+        holder = self.__dict__.get("_ipset_holder", False)
+        if holder is False:
+            holder = None
+            try:
+                scope_ns = os.readlink("/proc/%s/ns/net" % (getattr(self, "netns_pid", None) or "self"))
+                own_mnt = os.readlink("/proc/self/ns/mnt")
+            except OSError:
+                scope_ns = own_mnt = None
+            if scope_ns and which("nsenter"):
+                for d in sorted(os.listdir("/proc"), key=lambda x: (len(x), x)):
+                    if not d.isdigit():
+                        continue
+                    try:
+                        if os.readlink("/proc/%s/ns/net" % d) != scope_ns or os.readlink("/proc/%s/ns/mnt" % d) == own_mnt:
+                            continue
+                    except OSError:
+                        continue
+                    b = next((b for b in ("/usr/sbin/ipset", "/sbin/ipset", "/usr/bin/ipset")
+                              if os.path.isfile(in_root("/proc/%s/root" % d, b))), None)
+                    if b:
+                        holder = (int(d), b)
+                        break
+            self._ipset_holder = holder
+            log("ipset via container: %s" % (holder,))
+        if not holder:
+            return 1, ""
+        rc, out, _ = run(["nsenter", "-t", str(holder[0]), "-m", "-n", "--", holder[1], "list", name], timeout=10)
+        return rc, out
 
     def public_addrs(self, fam, pub):
         """Addresses on the interfaces with a default route, where traffic from outside arrives;
@@ -1128,7 +1165,10 @@ def _ipt_cond(text, port, pub, pub_addrs=None, ipset=None):
         elif t == "--match-set":
             flags = tok[i + 2] if i + 2 < len(tok) else ""
             fl = flags.split(",")
-            info = ipset(val) if ipset and not neg and fl[-1:] == ["dst"] and "src" not in fl else None
+            dst_set = bool(ipset) and not neg and fl[-1:] == ["dst"] and "src" not in fl
+            info = ipset(val) if dst_set else None
+            if dst_set and info is None:
+                r["note"] = "ipset %s could not be read" % val
             if info is not None:
                 # a set of destination ports: a port not in it cannot match this rule
                 if port not in info[1]:
@@ -1284,7 +1324,7 @@ def _walk_base(chains, key, cond, tool, sources=None):
                     if sources is not None:
                         sources.append((path + tuple(c.get("srcs") or ())) or (("other", "condition not resolved"),))
                 elif acc["open"] is None:
-                    acc["open"] = "%s %s: %s" % (tool, "/".join(k[-2:]), text)
+                    acc["open"] = "%s %s: %s%s" % (tool, "/".join(k[-2:]), text, " (%s)" % c["note"] if c.get("note") else "")
                 if uncond:
                     return True
             elif c["verdict"] == "drop":
