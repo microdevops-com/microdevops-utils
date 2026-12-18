@@ -309,6 +309,26 @@ if __name__ == "__main__":
                         item["docker_mode"] = False
                     if "docker_container" not in item:
                         item["docker_container"] = "empty"
+                    if "docker_user" not in item:
+                        item["docker_user"] = ""
+
+                    docker_setup = ""
+                    if item["docker_mode"]:
+                        docker_setup = 'docker() { env -u DOCKER_CONTEXT docker --host unix:///var/run/docker.sock "$@"; }'
+                        if item["docker_user"]:
+                            docker_run_as = ""
+                            if item["docker_user"] != item["connect_user"]:
+                                docker_run_as = 'runuser -u "{user}" -- '.format(user=item["docker_user"])
+                            docker_setup = textwrap.dedent(
+                                """\
+                                docker_user_uid=$(id -u "{user}")
+                                docker_user_home=$(getent passwd "{user}" | cut -d: -f6)
+                                docker() {{
+                                    {docker_run_as}env -u DOCKER_CONTEXT -u DOCKER_CONFIG PATH="$docker_user_home/bin:$PATH" docker --host "unix:///run/user/$docker_user_uid/docker.sock" "$@"
+                                }}
+                                """
+                            ).format(user=item["docker_user"], docker_run_as=docker_run_as)
+
                     if "db_user" not in item:
                         item["db_user"] = None
 
@@ -1019,6 +1039,7 @@ if __name__ == "__main__":
                                                 set -x
                                                 set -e
                                                 set -o pipefail
+                                                {docker_setup}
                                                 mkdir -p {mysql_dump_dir}
                                                 chmod 700 {mysql_dump_dir}
                                                 while [[ -d {mysql_dump_dir}/dump.lock ]]; do
@@ -1037,6 +1058,7 @@ if __name__ == "__main__":
                                             user=item["connect_user"],
                                             host=item["connect_host"],
                                             mysql_dump_dir=item["mysql_dump_dir"],
+                                            docker_setup=docker_setup,
                                             mmin="59" if "retain_hourly" in item else "720",
                                             script_dump_part=script_dump_part
                                         )
@@ -1301,6 +1323,7 @@ if __name__ == "__main__":
                                             set -x
                                             set -e
                                             set -o pipefail
+                                            {docker_setup}
                                             mkdir -p {postgresql_dump_dir}
                                             chmod 700 {postgresql_dump_dir}
                                             {chown_part}
@@ -1323,6 +1346,7 @@ if __name__ == "__main__":
                                         user=item["connect_user"],
                                         host=item["connect_host"],
                                         postgresql_dump_dir=item["postgresql_dump_dir"],
+                                        docker_setup=docker_setup,
                                         mmin="59" if "retain_hourly" in item else "720",
                                         script_dump_part=script_dump_part,
                                         pg_dump_filter=item["pg_dump_filter"],
